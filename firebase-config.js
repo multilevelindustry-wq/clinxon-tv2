@@ -1,12 +1,13 @@
 // Public Firebase web-app configuration. Security must be enforced by Firestore Rules.
 export const firebaseConfig = {
-  apiKey: "AIzaSyAC3qCkDfdS2X8YA6deg01lXif7qAStfQQ",
-  authDomain: "neostore-81b57.firebaseapp.com",
-  projectId: "neostore-81b57",
-  storageBucket: "neostore-81b57.firebasestorage.app",
-  messagingSenderId: "760637387702",
-  appId: "1:760637387702:web:3c7c231c34a3513d1a4717"
-};
+    apiKey: "AIzaSyD1bkVMeIL7dSWNB_QYcU6TcqOKjJpg46U",
+    authDomain: "signal-bot-eb26b.firebaseapp.com",
+    databaseURL: "https://signal-bot-eb26b-default-rtdb.firebaseio.com",
+    projectId: "signal-bot-eb26b",
+    storageBucket: "signal-bot-eb26b.firebasestorage.app",
+    messagingSenderId: "545588640170",
+    appId: "1:545588640170:web:ff99dd03006a90a1c293d3"
+  };
 
 export const cloudinaryConfig = {
   cloudName: "diqrjgobk",
