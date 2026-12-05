@@ -24,10 +24,6 @@ const activeAdmin = () => state.admin;
 const userName = () => state.user?.displayName || state.user?.email?.split("@")[0] || "Viewer";
 
 function setPage(page){
-  if(page==="admin" && !state.admin){
-    showToast("Administrator access required. Sign in with the Firebase admin account.");
-    return;
-  }
   state.page=page;
   ["catalogSection","scheduleSection","watchDetailSection","adminSection"].forEach(id=>$(id).classList.add("hidden"));
   $("hero").classList.toggle("hidden", page!=="home");
@@ -214,45 +210,48 @@ function setUserUI(){
   $("signInBtn").classList.toggle("hidden",!!state.user);
   $("profileBtn").classList.toggle("hidden",!state.user);
   $("profileBtn").textContent=state.user?(state.user.email?.[0]||"U").toUpperCase():"U";
-
-  // Put the admin entry in the actual navigation bar, not beside the page content.
-  let adminButton=document.querySelector('.main-nav [data-page="admin"]');
-  if(state.user && state.admin){
-    if(!adminButton){
-      adminButton=document.createElement("button");
-      adminButton.type="button";
-      adminButton.className="nav-link";
-      adminButton.dataset.page="admin";
-      adminButton.textContent="Admin";
-      adminButton.addEventListener("click",()=>setPage("admin"));
-      document.querySelector(".main-nav").appendChild(adminButton);
-    }
-  }else if(adminButton){
-    adminButton.remove();
-  }
+  if(state.admin){let b=document.querySelector('[data-page="admin"]');if(!b){b=document.createElement("button");b.className="nav-link";b.dataset.page="admin";b.textContent="Admin";$("adminSection").before(b);b.onclick=()=>setPage("admin");}}
+  else document.querySelector('[data-page="admin"]')?.remove();
 }
-onAuthStateChanged(auth,async user=>{
-  state.user=user;
-  state.admin=false;
-  if(user){
-    try{
-      // Force-refresh the ID token so a newly assigned Firebase custom claim is picked up.
-      const tokenResult=await user.getIdTokenResult(true);
-      state.admin=tokenResult.claims.admin===true;
-      if(state.admin && state.page==="admin") setPage("admin");
-    }catch(error){
-      console.error("Could not verify Firebase administrator claim:",error);
-      state.admin=false;
+
+// Clixontv's one authorized admin identity. The custom claim is still
+// required so the existing Firestore security rules continue to protect writes.
+const CLIXONTV_ADMIN_UID = "gwA3HIBBsbRdKChL9W6vckxvD5Y2";
+const CLIXONTV_ADMIN_EMAIL = "zongo247customer.care@gmail.com";
+
+onAuthStateChanged(auth, async user => {
+  state.user = user;
+  state.admin = false;
+
+  if (user) {
+    try {
+      const token = await user.getIdTokenResult(true);
+      const identityMatches =
+        user.uid === CLIXONTV_ADMIN_UID &&
+        (user.email || "").trim().toLowerCase() === CLIXONTV_ADMIN_EMAIL;
+
+      // Never grant admin privileges from a browser-editable Firestore field.
+      state.admin = identityMatches && token.claims.admin === true;
+      startPresence();
+    } catch (error) {
+      console.error("Could not verify Clixontv admin access:", error);
+      state.admin = false;
+      startPresence();
     }
-    startPresence();
-  }else{
+  } else {
     stopPresence();
-    if(state.page==="admin") setPage("home");
   }
+
   setUserUI();
   renderAdmin();
-});
 
+  // Open the admin dashboard automatically after the authorized admin signs in.
+  if (state.admin) {
+    setPage("admin");
+  } else if (state.page === "admin") {
+    setPage("home");
+  }
+});
 $("signInBtn").onclick=()=>openAuth();
 $("communitySignIn").onclick=()=>openAuth();
 $("profileBtn").onclick=async()=>{if(confirm("Sign out of Clixontv?")){await signOut(auth);showToast("You have signed out.");}};
