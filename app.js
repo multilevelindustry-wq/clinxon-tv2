@@ -208,47 +208,48 @@ function stopPresence(){
   state.presenceId=null;
 }
 onSnapshot(query(collection(db,"livePresence"),where("expiresAt",">",Timestamp.now())),snap=>{$("liveViewerCount").textContent=snap.size.toLocaleString();});
-// Clixontv administrator is verified against the Firestore `admin` collection.
-// Expected document: admin/{UID}, or a document in `admin` containing `uid` and/or `email`.
-// The fixed UID + email below are an additional allow-list check, not a replacement for Firestore Rules.
-const CLIXON_ADMIN_UID = "gwA3HIBBsbRdKChL9W6vckxvD5Y2";
-const CLIXON_ADMIN_EMAIL = "zongo247customer.care@gmail.com".toLowerCase();
+// Verify the signed-in user against their own record in `admin` or `admins`.
+// Supported records: document ID = Auth UID, or fields uid/email.
+const CLIXON_ADMIN_EMAIL = "zongo247customer.care@gmail.com";
 
 async function isApprovedAdmin(user){
-  if(!user || user.uid !== CLIXON_ADMIN_UID || (user.email||"").toLowerCase() !== CLIXON_ADMIN_EMAIL) return false;
+  if(!user || (user.email||"").toLowerCase() !== CLIXON_ADMIN_EMAIL) return false;
+  const uid=user.uid;
+  const collections=["admins","admin"];
   try {
-    // First support the common layout: collection `admin`, document ID = Firebase Auth UID.
-    const byUid = await getDoc(doc(db,"admin",CLIXON_ADMIN_UID));
-    if(byUid.exists()){
-      const data=byUid.data()||{};
-      if(data.uid && data.uid !== CLIXON_ADMIN_UID) return false;
-      if(data.email && String(data.email).toLowerCase() !== CLIXON_ADMIN_EMAIL) return false;
-      if(data.active === false || data.isActive === false || data.status === "disabled") return false;
-      return true;
-    }
-
-    // Also support an admin document whose Firestore document ID is auto-generated.
-    const byUidField = await getDocs(query(collection(db,"admin"),where("uid","==",CLIXON_ADMIN_UID),limit(1)));
-    if(!byUidField.empty){
-      const data=byUidField.docs[0].data()||{};
-      if(data.email && String(data.email).toLowerCase() !== CLIXON_ADMIN_EMAIL) return false;
-      if(data.active === false || data.isActive === false || data.status === "disabled") return false;
-      return true;
-    }
-    const byEmailField = await getDocs(query(collection(db,"admin"),where("email","==",CLIXON_ADMIN_EMAIL),limit(1)));
-    if(!byEmailField.empty){
-      const data=byEmailField.docs[0].data()||{};
-      if(data.uid && data.uid !== CLIXON_ADMIN_UID) return false;
-      if(data.active === false || data.isActive === false || data.status === "disabled") return false;
-      return true;
+    for(const name of collections){
+      // Common layout: admin(s)/{Firebase Auth UID}.
+      const byUid=await getDoc(doc(db,name,uid));
+      if(byUid.exists()){
+        const data=byUid.data()||{};
+        if(data.uid && data.uid!==uid) continue;
+        if(data.email && String(data.email).toLowerCase()!==CLIXON_ADMIN_EMAIL) continue;
+        if(data.active===false || data.isActive===false || data.status==="disabled") continue;
+        return true;
+      }
+      // Also support auto-generated document IDs with an email or UID field.
+      const byEmail=await getDocs(query(collection(db,name),where("email","==",CLIXON_ADMIN_EMAIL),limit(1)));
+      if(!byEmail.empty){
+        const data=byEmail.docs[0].data()||{};
+        if(data.uid && data.uid!==uid) continue;
+        if(data.active===false || data.isActive===false || data.status==="disabled") continue;
+        return true;
+      }
+      const byUidField=await getDocs(query(collection(db,name),where("uid","==",uid),limit(1)));
+      if(!byUidField.empty){
+        const data=byUidField.docs[0].data()||{};
+        if(data.email && String(data.email).toLowerCase()!==CLIXON_ADMIN_EMAIL) continue;
+        if(data.active===false || data.isActive===false || data.status==="disabled") continue;
+        return true;
+      }
     }
     return false;
   } catch(error) {
     console.error("Clixontv admin document check failed:",error);
-    if(error.code === "permission-denied") {
-      showToast("Admin document access is blocked by Firestore Rules. Allow this signed-in UID to read its admin record.");
+    if(error.code==="permission-denied"){
+      showToast("Firestore Rules are blocking access to your own admin record. Update the admin read rule, then sign in again.");
     } else {
-      showToast("Could not verify the admin document. Check the admin collection and Firestore Rules.");
+      showToast("Could not verify the admin record. Check the collection name and Firestore Rules.");
     }
     return false;
   }
@@ -298,16 +299,31 @@ document.querySelectorAll("[data-close]").forEach(b=>b.onclick=()=>$(b.dataset.c
 $("authSwitch").onclick=()=>{state.authMode=state.authMode==="login"?"register":"login";$("authHeading").textContent=state.authMode==="login"?"Sign in to Clixontv":"Create your free account";$("authSubmit").textContent=state.authMode==="login"?"Sign in":"Create account";$("authSwitch").textContent=state.authMode==="login"?"New here? Create an account":"Already registered? Sign in";$("authPassword").setAttribute("autocomplete",state.authMode==="login"?"current-password":"new-password");};
 $("authForm").onsubmit=async e=>{e.preventDefault();$("authError").textContent="";try{if(state.authMode==="login")await signInWithEmailAndPassword(auth,$("authEmail").value,$("authPassword").value);else await createUserWithEmailAndPassword(auth,$("authEmail").value,$("authPassword").value);$("authModal").classList.add("hidden");showToast("Welcome to Clixontv!");}catch(err){$("authError").textContent=err.message;}};
 
-async function loadComments(programId){
-  if(state.commentsUnsub)state.commentsUnsub();
-  const q=query(collection(db,"comments"),where("programId","==",programId),where("parentId","==",null),orderBy("createdAt","desc"),limit(50));
-  state.commentsUnsub=onSnapshot(q,async snap=>{
-    const roots=snap.docs.map(d=>({id:d.id,...d.data()}));
-    const repliesSnap=await getDocs(query(collection(db,"comments"),where("programId","==",programId),where("parentId","!=",null),orderBy("parentId"),orderBy("createdAt","asc")));
-    const replies=repliesSnap.docs.map(d=>({id:d.id,...d.data()}));
-    $("commentsList").innerHTML=roots.length?roots.map(c=>renderComment(c,replies.filter(r=>r.rootId===c.id))).join(""):`<div class="empty-state">Be the first to comment.</div>`;
-    bindCommentActions(programId);
-  },e=>{$("commentsList").innerHTML=`<div class="empty-state">Comments are temporarily unavailable. ${safe(e.message)}</div>`;});
+function loadComments(programId){
+  if(state.commentsUnsub){state.commentsUnsub();state.commentsUnsub=null;}
+  $("commentsList").innerHTML=`<div class="empty-state">Loading comments…</div>`;
+  // Use one programId-only listener. Filtering and sorting happen locally so
+  // comments do not depend on composite Firestore indexes or a second query.
+  const q=query(collection(db,"comments"),where("programId","==",programId));
+  state.commentsUnsub=onSnapshot(q,snap=>{
+    try{
+      if(state.selected?.id!==programId)return;
+      const all=snap.docs.map(d=>({id:d.id,...d.data()}));
+      const roots=all.filter(c=>c.parentId===null||c.parentId===undefined);
+      const replies=all.filter(c=>c.parentId!==null&&c.parentId!==undefined);
+      const timeOf=c=>c.createdAt?.toMillis?c.createdAt.toMillis():(c.createdAt?.seconds?c.createdAt.seconds*1000:0);
+      roots.sort((a,b)=>timeOf(b)-timeOf(a));
+      replies.sort((a,b)=>timeOf(a)-timeOf(b));
+      $("commentsList").innerHTML=roots.length?roots.map(c=>renderComment(c,replies.filter(r=>r.rootId===c.id||r.parentId===c.id))).join(""):`<div class="empty-state">Be the first to comment.</div>`;
+      bindCommentActions(programId);
+    }catch(err){
+      console.error("Could not render comments:",err);
+      $("commentsList").innerHTML=`<div class="empty-state">Comments could not be displayed. Please try again.</div>`;
+    }
+  },e=>{
+    console.error("Comments listener failed:",e);
+    $("commentsList").innerHTML=`<div class="empty-state">Comments are temporarily unavailable. ${safe(e.message)}</div>`;
+  });
 }
 function renderComment(c,replies=[]){
   return `<div class="comment-card"><div class="comment-head"><span class="avatar">${safe((c.displayName||"V")[0].toUpperCase())}</span><b>${safe(c.displayName||"Viewer")}</b><span class="muted">${c.createdAt?.toDate?fmtDateTime(c.createdAt):"Just now"}</span></div><div class="comment-body">${safe(c.text)}</div><div class="comment-actions"><button data-react="${safe(c.id)}">♡ ${Number(c.likes||0)} Like</button><button data-reply="${safe(c.id)}">Reply</button></div><div class="reply-list">${replies.map(r=>`<div class="reply-item"><div class="comment-head"><span class="avatar">${safe((r.displayName||"V")[0].toUpperCase())}</span><b>${safe(r.displayName||"Viewer")}</b></div><div class="comment-body">${safe(r.text)}</div><div class="comment-actions"><button data-react="${safe(r.id)}">♡ ${Number(r.likes||0)} Like</button><button data-reply="${safe(c.id)}">Reply</button></div></div>`).join("")}</div><div class="reply-box hidden" id="reply-${safe(c.id)}"><input placeholder="Write a reply…" maxlength="1500"><button class="text-btn" data-send-reply="${safe(c.id)}">Send</button></div></div>`;
@@ -317,7 +333,26 @@ function bindCommentActions(programId){
   document.querySelectorAll("[data-reply]").forEach(b=>b.onclick=()=>{if(!state.user){openAuth();return;}const box=$("reply-"+b.dataset.reply);box?.classList.toggle("hidden");box?.querySelector("input")?.focus();});
   document.querySelectorAll("[data-send-reply]").forEach(b=>b.onclick=async()=>{const box=$("reply-"+b.dataset.sendReply);const text=box.querySelector("input").value.trim();if(!text)return;try{await addDoc(collection(db,"comments"),{programId,parentId:b.dataset.sendReply,rootId:b.dataset.sendReply,text,uid:state.user.uid,displayName:userName(),likes:0,createdAt:serverTimestamp()});box.querySelector("input").value="";showToast("Reply posted.");}catch(e){showToast(e.message);}});
 }
-$("postComment").onclick=async()=>{if(!state.user){openAuth();return;}const text=$("commentInput").value.trim();if(!text||!state.selected)return;try{await addDoc(collection(db,"comments"),{programId:state.selected.id,parentId:null,rootId:null,text,uid:state.user.uid,displayName:userName(),likes:0,createdAt:serverTimestamp()});$("commentInput").value="";showToast("Comment posted.");}catch(e){showToast(e.message);}};
+$("postComment").onclick=async()=>{
+  if(!state.user){openAuth();return;}
+  const text=$("commentInput").value.trim();
+  if(!text||!state.selected)return;
+  const button=$("postComment");
+  button.disabled=true;
+  try{
+    await addDoc(collection(db,"comments"),{
+      programId:state.selected.id,parentId:null,rootId:null,text,
+      uid:state.user.uid,displayName:userName(),likes:0,createdAt:serverTimestamp()
+    });
+    $("commentInput").value="";
+    showToast("Comment posted.");
+  }catch(e){
+    console.error("Comment could not be saved:",e);
+    showToast(`Comment not posted: ${e.message||"Please check your connection and Firestore permissions."}`);
+  }finally{
+    button.disabled=false;
+  }
+};
 
 function renderAdmin(){
   if(!state.admin)return;
@@ -345,10 +380,16 @@ async function uploadToCloudinary(resourceType,callback){
 let ffmpegInstance=null;
 async function getFFmpeg(){
   if(ffmpegInstance)return ffmpegInstance;
-  const {FFmpeg}=await import("https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/index.js");
+  const [{FFmpeg},{toBlobURL}]=await Promise.all([
+    import("https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/index.js"),
+    import("https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/utils.js")
+  ]);
   ffmpegInstance=new FFmpeg();
   ffmpegInstance.on("progress",({progress})=>{$("uploadProgress").textContent=`Preparing video parts… ${Math.max(0,Math.min(100,Math.round(progress*100)))}%`;});
-  await ffmpegInstance.load({coreURL:"https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js",wasmURL:"https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.wasm"});
+  const coreBase="https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd";
+  const coreURL=await toBlobURL(`${coreBase}/ffmpeg-core.js`,"text/javascript");
+  const wasmURL=await toBlobURL(`${coreBase}/ffmpeg-core.wasm`,"application/wasm");
+  await ffmpegInstance.load({coreURL,wasmURL});
   return ffmpegInstance;
 }
 function cloudinaryUploadFile(file,publicId,onProgress){
@@ -405,7 +446,7 @@ async function splitAndUploadMovie(file){
     $("uploadVideoUrl").value=uploaded[0].videoUrl;showToast(`${uploaded.length} movie part${uploaded.length===1?"":"s"} published to Clixontv.`);
   }catch(err){console.error("Automatic movie splitting/upload failed",err);$("uploadProgress").textContent="Upload failed: "+(err.message||"Unknown error");showToast(err.message||"Could not split and upload this movie.");}
 }
-"uploadPosterBtn").onclick=()=>uploadToCloudinary("image",url=>{$("uploadPoster").value=url;$("uploadProgress").textContent="Poster uploaded.";});
+$("uploadPosterBtn").onclick=()=>uploadToCloudinary("image",url=>{$("uploadPoster").value=url;$("uploadProgress").textContent="Poster uploaded.";});
 $("uploadVideoBtn").onclick=()=>{
   if(!state.admin){showToast("Admin access is required.");return;}
   const picker=document.createElement("input");picker.type="file";picker.accept="video/*,.mp4,.mov,.m4v,.webm,.mkv,.avi";picker.onchange=()=>{const file=picker.files?.[0];if(file)splitAndUploadMovie(file);};picker.click();

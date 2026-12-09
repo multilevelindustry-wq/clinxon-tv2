@@ -2,14 +2,28 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     function signedIn() { return request.auth != null; }
-    function isAdmin() { return signedIn() && request.auth.token.admin == true; }
+    function adminEmail() {
+      return signedIn() && request.auth.token.email == 'zongo247customer.care@gmail.com';
+    }
+    function adminRecordExists() {
+      return signedIn() && (
+        exists(/databases/$(database)/documents/admin/$(request.auth.uid)) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+    function isAdmin() { return adminEmail() && adminRecordExists(); }
 
+    match /admin/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || adminEmail());
+      allow write: if false;
+    }
+    match /admins/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || adminEmail());
+      allow write: if false;
+    }
     match /programmes/{id} {
       allow read: if true;
-      allow create, delete: if isAdmin();
-      allow update: if isAdmin() ||
-        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['totalViews','updatedAt']) &&
-         request.resource.data.totalViews == resource.data.totalViews + 1);
+      allow create, update, delete: if isAdmin();
     }
     match /schedules/{id} {
       allow read: if true;
@@ -30,15 +44,19 @@ service cloud.firestore {
         && request.resource.data.text is string
         && request.resource.data.text.size() > 0
         && request.resource.data.text.size() <= 1500;
-      allow update: if signedIn() &&
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes']) &&
-        request.resource.data.likes == resource.data.likes + 1;
-      allow delete: if isAdmin() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow update: if signedIn() && (
+        resource.data.uid == request.auth.uid ||
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes'])
+          && request.resource.data.likes is int
+          && request.resource.data.likes >= resource.data.likes)
+      );
+      allow delete: if signedIn() && (resource.data.uid == request.auth.uid || isAdmin());
     }
     match /livePresence/{id} {
       allow read: if true;
       allow create, update: if signedIn() && request.resource.data.uid == request.auth.uid;
       allow delete: if signedIn() && resource.data.uid == request.auth.uid;
     }
+    match /{document=**} { allow read, write: if false; }
   }
 }
