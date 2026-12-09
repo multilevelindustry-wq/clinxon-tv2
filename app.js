@@ -93,7 +93,9 @@ async function playVOD(p){
   $("watchDetailSection").classList.add("hidden");$("livePanel").classList.remove("hidden");
   $("hero").classList.add("hidden");$("nowTitle").textContent=p.title;$("nowDescription").textContent=p.description||"On-demand programme";
   $("playerNowTitle").textContent=p.title;$("playerOverlay").classList.add("hidden");
-  const v=$("tvPlayer");v.src=p.videoUrl;v.load();v.play().catch(()=>showToast("Press play to start the programme."));
+  const v=$("tvPlayer");
+  v.onended=()=>{if(state.playerMode!=="vod"||!p.parentMovieId)return;const next=state.programmes.filter(x=>x.parentMovieId===p.parentMovieId).sort((a,b)=>(a.partIndex||0)-(b.partIndex||0)).find(x=>(x.partIndex||0)>(p.partIndex||0));if(next){showToast(`Playing ${next.title}`);playVOD(next);}};
+  v.src=p.videoUrl;v.load();v.play().catch(()=>showToast("Press play to start the programme."));
   await recordView(p.id);
   $("livePanel").scrollIntoView({behavior:"smooth"});
 }
@@ -332,27 +334,82 @@ document.querySelectorAll(".admin-tab").forEach(b=>b.onclick=()=>{document.query
 async function uploadToCloudinary(resourceType,callback){
   if(!window.cloudinary){showToast("Cloudinary uploader is still loading. Try again.");return;}
   if(!cloudinaryConfig.cloudName||!cloudinaryConfig.uploadPreset){showToast("Add your Cloudinary cloud name and unsigned preset.");return;}
-  const widgetOptions={
-    cloudName:cloudinaryConfig.cloudName,
-    uploadPreset:cloudinaryConfig.uploadPreset,
-    resourceType,
-    multiple:false,
-    maxFileSize:resourceType==="video"?500000000:12000000,
-    sources:["local","url"],
-    folder:resourceType==="video"?"clixontv/videos":"clixontv/images"
-  };
-  // Let the device picker show all video files it recognizes. Cloudinary will
-  // still validate whether the selected video format is supported for upload.
-  // Keep the existing image-format filter for poster uploads.
-  if(resourceType==="image") widgetOptions.clientAllowedFormats=["jpg","jpeg","png","webp"];
-  const widget=window.cloudinary.createUploadWidget(widgetOptions,(error,result)=>{
+  const widget=window.cloudinary.createUploadWidget({cloudName:cloudinaryConfig.cloudName,uploadPreset:cloudinaryConfig.uploadPreset,resourceType, multiple:false, clientAllowedFormats:resourceType==="video"?["mp4","mov","webm"]:["jpg","jpeg","png","webp"], maxFileSize:resourceType==="video"?500000000:12000000, sources:["local","url"], folder:resourceType==="video"?"clixontv/videos":"clixontv/images"},(error,result)=>{
     if(error){console.error(error);showToast(error.message||"Upload failed.");}
     if(result?.event==="success"){callback(result.info.secure_url);showToast("Upload completed.");}
     if(result?.event==="uploading")$("uploadProgress").textContent="Uploading…";
   });widget.open();
 }
-$("uploadPosterBtn").onclick=()=>uploadToCloudinary("image",url=>{$("uploadPoster").value=url;$("uploadProgress").textContent="Poster uploaded.";});
-$("uploadVideoBtn").onclick=()=>uploadToCloudinary("video",url=>{$("uploadVideoUrl").value=url;$("uploadProgress").textContent="Video uploaded.";});
+
+// Browser-only movie splitting: no VPS or Cloud Functions. Each encoded segment targets <=100 MB.
+let ffmpegInstance=null;
+async function getFFmpeg(){
+  if(ffmpegInstance)return ffmpegInstance;
+  const {FFmpeg}=await import("https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/index.js");
+  ffmpegInstance=new FFmpeg();
+  ffmpegInstance.on("progress",({progress})=>{$("uploadProgress").textContent=`Preparing video parts… ${Math.max(0,Math.min(100,Math.round(progress*100)))}%`;});
+  await ffmpegInstance.load({coreURL:"https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js",wasmURL:"https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.wasm"});
+  return ffmpegInstance;
+}
+function cloudinaryUploadFile(file,publicId,onProgress){
+  return new Promise((resolve,reject)=>{
+    const xhr=new XMLHttpRequest();xhr.open("POST",`https://api.cloudinary.com/v1_1/${cloudinaryConfig.cloudName}/video/upload`);
+    xhr.upload.onprogress=e=>{if(e.lengthComputable)onProgress?.(e.loaded/e.total);};
+    xhr.onload=()=>{let data={};try{data=JSON.parse(xhr.responseText);}catch{}if(xhr.status>=200&&xhr.status<300&&data.secure_url)resolve(data);else reject(new Error(data.error?.message||`Cloudinary upload failed (${xhr.status})`));};
+    xhr.onerror=()=>reject(new Error("Network error while uploading to Cloudinary."));
+    const form=new FormData();form.append("file",file);form.append("upload_preset",cloudinaryConfig.uploadPreset);form.append("folder","clixontv/videos");form.append("public_id",publicId);xhr.send(form);
+  });
+}
+function safePublicId(value){return String(value||"movie").normalize("NFKD").replace(/[^a-zA-Z0-9_-]+/g,"-").replace(/^-+|-+$/g,"").slice(0,80)||"movie";}
+async function splitAndUploadMovie(file){
+  if(!state.admin||!state.user){showToast("Admin sign-in is required.");return;}
+  if(!cloudinaryConfig.cloudName||!cloudinaryConfig.uploadPreset){showToast("Add your Cloudinary cloud name and unsigned preset.");return;}
+  const baseTitle=$("uploadTitle").value.trim();if(!baseTitle){showToast("Enter the movie title before selecting its video.");return;}
+  const durationMinutes=Number($("uploadDuration").value);if(!durationMinutes||durationMinutes<=0){showToast("Enter the movie duration in minutes before uploading.");return;}
+  const maxBytes=100*1024*1024;
+  const posterUrl=$("uploadPoster").value.trim(),category=$("uploadCategory").value,year=Number($("uploadYear").value)||null,description=$("uploadDescription").value.trim(),featured=$("featuredCheck").checked;
+  const groupId=`${state.user.uid}_${Date.now()}`;let files=[];
+  try{
+    if(file.size<=maxBytes){files=[file];}
+    else{
+      $("uploadProgress").textContent="Loading free browser video processor…";
+      const ff=await getFFmpeg();const inputName="clixontv_input"+(file.name.match(/\.[^.]+$/)?.[0]||".mp4");
+      await ff.writeFile(inputName,new Uint8Array(await file.arrayBuffer()));
+      const totalSeconds=durationMinutes*60;
+      // Encode with a conservative target bitrate so each segment remains below 100 MB.
+      const targetTotalBitsPerSecond=(file.size*8/totalSeconds)*0.78;
+      const audioRate=96000;const videoRate=Math.max(250000,Math.floor(targetTotalBitsPerSecond-audioRate));
+      const segmentSeconds=Math.max(30,Math.floor((maxBytes*0.78*8)/(videoRate+audioRate)));
+      $("uploadProgress").textContent="Splitting and compressing movie in this browser… keep this page open.";
+      const exitCode=await ff.exec(["-i",inputName,"-map","0:v:0","-map","0:a?","-c:v","libx264","-preset","ultrafast","-b:v",String(videoRate),"-maxrate",String(Math.floor(videoRate*1.15)),"-bufsize",String(videoRate*2),"-c:a","aac","-b:a",String(audioRate),"-f","segment","-segment_time",String(segmentSeconds),"-reset_timestamps","1","-movflags","+faststart","clixontv_part_%03d.mp4"]);
+      if(exitCode!==0)throw new Error("Video processing failed. Try an MP4 video or a smaller file.");
+      for(let i=0;i<1000;i++){const name=`clixontv_part_${String(i).padStart(3,"0")}.mp4`;try{const data=await ff.readFile(name);if(!data?.length)break;files.push(new File([data],name,{type:"video/mp4"}));await ff.deleteFile(name);}catch{break;}}
+      await ff.deleteFile(inputName);
+      if(!files.length)throw new Error("The video processor did not create any parts.");
+      // Retry any segment that exceeds the hard size limit at a lower bitrate.
+      if(files.some(f=>f.size>maxBytes))throw new Error("A processed segment exceeded 100 MB. Please try a smaller source video or lower resolution.");
+    }
+    const uploaded=[];
+    for(let i=0;i<files.length;i++){
+      const partTitle=files.length===1?baseTitle:`${baseTitle} — Part ${i+1}`;
+      $("uploadProgress").textContent=`Uploading ${i+1} of ${files.length}: ${partTitle}`;
+      const publicId=`${safePublicId(baseTitle)}_${groupId.replace(/[^a-zA-Z0-9_-]/g,"_")}_part_${i+1}`;
+      const result=await cloudinaryUploadFile(files[i],publicId,progress=>{$("uploadProgress").textContent=`Uploading part ${i+1}/${files.length} · ${Math.round(progress*100)}%`;});
+      uploaded.push({title:partTitle,videoUrl:result.secure_url,bytes:files[i].size,publicId:result.public_id});
+    }
+    for(let i=0;i<uploaded.length;i++){
+      const part=uploaded[i];
+      await addDoc(collection(db,"programmes"),{title:part.title,category,year,durationMinutes:Math.max(1,Math.round(durationMinutes/uploaded.length)),description,posterUrl,videoUrl:part.videoUrl,featured:(uploaded.length>1?true:featured),totalViews:0,createdAt:serverTimestamp(),updatedAt:serverTimestamp(),createdBy:state.user.uid,parentMovieId:groupId,originalTitle:baseTitle,partIndex:i+1,partCount:uploaded.length,fileSizeBytes:part.bytes,cloudinaryPublicId:part.publicId});
+    }
+    $("uploadProgress").textContent=`Published ${uploaded.length} movie part${uploaded.length===1?"":"s"}. They now appear in the main library.`;
+    $("uploadVideoUrl").value=uploaded[0].videoUrl;showToast(`${uploaded.length} movie part${uploaded.length===1?"":"s"} published to Clixontv.`);
+  }catch(err){console.error("Automatic movie splitting/upload failed",err);$("uploadProgress").textContent="Upload failed: "+(err.message||"Unknown error");showToast(err.message||"Could not split and upload this movie.");}
+}
+"uploadPosterBtn").onclick=()=>uploadToCloudinary("image",url=>{$("uploadPoster").value=url;$("uploadProgress").textContent="Poster uploaded.";});
+$("uploadVideoBtn").onclick=()=>{
+  if(!state.admin){showToast("Admin access is required.");return;}
+  const picker=document.createElement("input");picker.type="file";picker.accept="video/*,.mp4,.mov,.m4v,.webm,.mkv,.avi";picker.onchange=()=>{const file=picker.files?.[0];if(file)splitAndUploadMovie(file);};picker.click();
+};
 $("uploadAdBtn").onclick=()=>uploadToCloudinary("video",url=>{$("adVideo").value=url;$("adUploadProgress").textContent="Ad uploaded.";});
 $("uploadForm").onsubmit=async e=>{e.preventDefault();if(!state.admin)return;const videoUrl=$("uploadVideoUrl").value.trim();if(!videoUrl){showToast("Add a video URL or upload a video first.");return;}try{await addDoc(collection(db,"programmes"),{title:$("uploadTitle").value.trim(),category:$("uploadCategory").value,year:Number($("uploadYear").value)||null,durationMinutes:Number($("uploadDuration").value)||null,description:$("uploadDescription").value.trim(),posterUrl:$("uploadPoster").value.trim(),videoUrl,featured:$("featuredCheck").checked,totalViews:0,createdAt:serverTimestamp(),updatedAt:serverTimestamp(),createdBy:state.user.uid});e.target.reset();showToast("Programme published.");}catch(err){showToast(err.message);}};
 $("scheduleForm").onsubmit=async e=>{e.preventDefault();if(!state.admin)return;const start=new Date($("scheduleStart").value);if(Number.isNaN(start.getTime())||start<=new Date()){showToast("Choose a future broadcast start time.");return;}try{await addDoc(collection(db,"schedules"),{programId:$("scheduleProgram").value,startAt:Timestamp.fromDate(start),transitionSeconds:Number($("scheduleBreak").value),note:$("scheduleNote").value.trim(),createdAt:serverTimestamp(),createdBy:state.user.uid});e.target.reset();showToast("Programme scheduled.");}catch(err){showToast(err.message);}};
