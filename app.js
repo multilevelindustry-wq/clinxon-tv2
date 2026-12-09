@@ -378,19 +378,37 @@ async function uploadToCloudinary(resourceType,callback){
 
 // Browser-only movie splitting: no VPS or Cloud Functions. Each encoded segment targets <=100 MB.
 let ffmpegInstance=null;
+let ffmpegLoadPromise=null;
 async function getFFmpeg(){
+  // Share one in-flight initialization, but never cache an instance until load succeeds.
   if(ffmpegInstance)return ffmpegInstance;
-  const [{FFmpeg},{toBlobURL}]=await Promise.all([
-    import("https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/index.js"),
-    import("https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/utils.js")
-  ]);
-  ffmpegInstance=new FFmpeg();
-  ffmpegInstance.on("progress",({progress})=>{$("uploadProgress").textContent=`Preparing video parts… ${Math.max(0,Math.min(100,Math.round(progress*100)))}%`;});
-  const coreBase="https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd";
-  const coreURL=await toBlobURL(`${coreBase}/ffmpeg-core.js`,"text/javascript");
-  const wasmURL=await toBlobURL(`${coreBase}/ffmpeg-core.wasm`,"application/wasm");
-  await ffmpegInstance.load({coreURL,wasmURL});
-  return ffmpegInstance;
+  if(ffmpegLoadPromise)return ffmpegLoadPromise;
+  ffmpegLoadPromise=(async()=>{
+    let candidate=null;
+    try{
+      const [{FFmpeg},{toBlobURL}]=await Promise.all([
+        import("https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/index.js"),
+        import("https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/utils.js")
+      ]);
+      candidate=new FFmpeg();
+      candidate.on("progress",({progress})=>{$("uploadProgress").textContent=`Preparing video parts… ${Math.max(0,Math.min(100,Math.round(progress*100)))}%`;});
+      const coreBase="https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd";
+      const coreURL=await toBlobURL(`${coreBase}/ffmpeg-core.js`,"text/javascript");
+      const wasmURL=await toBlobURL(`${coreBase}/ffmpeg-core.wasm`,"application/wasm");
+      await candidate.load({coreURL,wasmURL});
+      // Publish only after load() resolves. Failed initialization can be retried cleanly.
+      ffmpegInstance=candidate;
+      return ffmpegInstance;
+    }catch(error){
+      try{candidate?.terminate();}catch{}
+      ffmpegInstance=null;
+      const detail=error?.message||String(error);
+      throw new Error(`Video processor could not initialize: ${detail}. Check your internet connection and reload the page before trying again.`);
+    }finally{
+      ffmpegLoadPromise=null;
+    }
+  })();
+  return ffmpegLoadPromise;
 }
 function cloudinaryUploadFile(file,publicId,onProgress){
   return new Promise((resolve,reject)=>{
